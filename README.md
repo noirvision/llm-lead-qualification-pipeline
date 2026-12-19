@@ -1,98 +1,52 @@
-# LLM-Powered Lead Qualification Pipeline
+# LLM job-post screening pipeline: Vollna → Make → Claude → Telegram
 
-Automated screening system that filters inbound freelance leads using Claude (LLM classification) — reducing daily lead triage from ~20 raw postings to 0–1 qualified notifications.
+A production pipeline that screens incoming freelance job posts with Claude and sends only the ones worth answering to a private Telegram channel. It has been running daily since October 2026; between Oct 10 and Dec 18, 2026 it logged 2,256 posts and passed 541 of them (24%).
 
-**Stack:** Claude API (Haiku) · Make.com · Webhooks · Telegram Bot API · JSON
+Stack: Make.com · Claude API (tool use, structured output) · Make data store · Google Sheets · Telegram Bot API · Vollna (job-feed monitoring)
 
----
+## The problem
 
-## The Problem
+A broad job-feed filter brings in 30+ posts a day. Most are wrong for one specific freelancer: the wrong platform, a design-only scope, a required phone call, a client hiring a designer, a stack the freelancer does not work in, content writing instead of building. Keyword filters cannot judge this: whether a post fits depends on several signals at once (scope, stack, budget, client history, what the client actually asks for). Reading every post by hand took about an hour a day.
 
-Inbound lead flow from Upwork (via Vollna monitoring) was noisy:
+## How it works
 
-- **~20 postings per day** matched broad keyword filters
-- **~95% were irrelevant** — wrong stack (React/WordPress), unverified clients, budgets below viable thresholds, or design-only scopes
-- Manual triage consumed **~1 hour every day** — reading, evaluating, and discarding postings one by one
+1. **Vollna** watches the job feed with a keyword filter (76 search words, 74 exclude words checked in title and description, hourly and fixed-price minimums) and sends each new match to a Make webhook.
+2. **Make** splits the delivery into single posts and checks a data store, so a post is never screened twice.
+3. **Title pre-filter in Make.** Posts whose title names a role that is never a fit (for example Full Stack, DevOps, Ads Manager, Appointment Setter, MVP) stop here, before any API call. This saves Make operations and API cost.
+4. **Claude** gets the post as labelled fields (title, description, budget, client country, spend, hire history, preferred qualifications) together with a long rule set, and is instructed to answer by calling a `verdict` tool. The tool schema has 10 required fields: `pass`, `type`, `category`, `design`, `budget`, `stop_reason`, `summary_ru`, `proof_ru`, `flags_ru`, `why_ru`.
+5. **Every post is logged** to a Google Sheet with the verdict, the reason, the flags and client data. This log is what the rules are tuned on.
+6. **A router** sends posts that passed to Telegram. If the API returns no verdict, a separate alert with the status code goes to the same channel, so a failed call is never silent.
 
-Keyword filters alone couldn't solve this: relevance depends on *combinations* of signals (stack + budget + client history), not individual keywords.
+## Key decisions
 
-## The Solution
+**Tool use instead of "reply only with JSON".** The verdict comes back as a tool call with a fixed schema, so Make reads `pass`, `stop_reason` and the other fields directly. No regex, no repair step. All 7 log rows without a verdict date from the first evening, Oct 10; since then every logged post has one.
 
-An event-driven pipeline where an LLM acts as a qualification layer between the lead source and my attention:
+**Numbered rules with two kinds of outcome.** The prompt lists numbered stops. Some reject the post (for example: a required spoken call, a client hiring a designer for design-only work, mobile app development, logo or brand identity as the main work, content creation, required proven experience in an area the freelancer does not work in). Others only add a flag to the message (for example: a cheap client history, a vague redesign brief, a code word the client asks applicants to include). When in doubt, the post passes with a flag: a missed good post costs more than reading one extra.
 
-```mermaid
-flowchart LR
-    A[Upwork posting] --> B[Vollna\nkeyword filters]
-    B --> C[Make.com\nCustom Webhook]
-    C --> D[Claude API\nLLM classification]
-    D -->|decision: YES| E[Telegram Bot\nnotification]
-    D -->|decision: NO| F[Discarded]
-```
+**Text in a post is data.** Job posts sometimes contain lines addressed to AI tools. The prompt tells the model to treat any such text as part of the post, flag it, and never follow it.
 
-1. **Vollna** monitors Upwork and applies first-pass keyword filters (runs every 15 minutes)
-2. Matching postings hit a **Make.com custom webhook**
-3. Make sends structured posting data to the **Claude API** via HTTP
-4. Claude classifies the lead against explicit business rules and returns a machine-readable verdict
-5. Accepted leads arrive as **Telegram notifications**; everything else is silently discarded
+**Filtering is split across three layers by cost.** Vollna excludes are free; the Make title filter costs one operation; Claude costs an API call. Each rule sits in the cheapest layer that can decide it reliably, and rules move between layers when the log shows a pattern.
 
-## Key Engineering Decisions
+**A model chosen for the rule set, not for the task size.** The first version used Claude Haiku with a few accept and reject lines. The rule set grew to dozens of numbered stops with exceptions and flags, and the pipeline now runs on a larger Claude model with a higher token limit. The API usage is covered by an existing monthly allowance.
 
-### Structured input, not raw text
-
-Instead of dumping the full posting into the prompt, the pipeline extracts and labels only decision-relevant fields — title, skills, budget, payment verification, client's average paid rate, and hire history:
-
-```
-TITLE: {title}
-SKILLS: {skills}
-BUDGET: {budget} {budget_type}
-VERIFIED: {payment_method_verified}
-AVG RATE: {avg_hourly_rate_paid}
-HIRES: {total_hires}
-```
-
-This keeps token usage minimal (Haiku, max 300 tokens per call), makes classifications consistent, and lets the model focus on the decision instead of parsing marketing copy.
-
-### Explicit accept/reject criteria in the prompt
-
-Business rules are encoded directly, so the LLM applies policy instead of inventing it:
-
-- **ACCEPT:** stack includes Webflow / SEO / CMS / GA4 / Wized / Xano, **and** budget ≥ $1,500 fixed or ≥ $50/hr, **and** client payment-verified
-- **REJECT:** primary stack is React / Node.js / WordPress / PHP / Shopify, unverified payment, design-only scope, fixed budget under $800, or client's average paid rate under $30/hr
-
-The avg-rate rule matters most: it catches clients whose *stated* budget looks fine but whose hiring history shows they actually pay commodity rates.
-
-### Machine-readable output, enforced by prompt design
-
-The model is constrained to reply **only** with JSON:
-
-```json
-{"decision": "YES", "reason": "one sentence"}
-```
-
-A single-purpose prompt ("Reply ONLY with JSON"), a strict output schema, and a low max-token ceiling together produce a stable, parseable verdict on every call — no post-processing regex, no retry loops for malformed output.
-
-### Cost-efficient model choice
-
-Classification is a narrow task with explicit rules — it doesn't need a frontier model. Claude Haiku handles it reliably at a fraction of the cost, which matters for a pipeline firing on every matching posting, every 15 minutes, indefinitely.
+**On/off by command.** The scenario is switched off at night. Before it is switched on again, the webhook queue is deleted, not processed: posts older than a few hours already have dozens of applicants, so screening them only costs money.
 
 ## Results
 
-| Metric | Before | After |
-|---|---|---|
-| Postings to review daily | ~20 | 0–1 |
-| Manual triage time | ~1 hr/day | ~0 |
-| Time saved | — | **~4 hrs/week** |
-| Missed relevant leads | — | none observed |
+| Metric | Value |
+|---|---|
+| Posts logged, Oct 10 – Dec 18, 2026 | 2,256 |
+| Passed and sent to Telegram | 541 (24%) |
+| Average per active day | ~33 logged, ~8 passed |
+| Posts read by hand before | every post, ~1 hour a day |
 
-The pipeline has been running in production since May 2026 on a 15-minute polling interval.
+The log also became a demand data set: posts grouped by direction and budget show which kinds of work are ordered most, and that drives which portfolio projects get built next.
 
-## What This Demonstrates
+## What this shows
 
-- Designing **LLM-in-the-loop automation** for a real business process
-- **Prompt engineering for reliability**: structured inputs, explicit policy, enforced JSON output
-- **Cost-aware model selection** (small model for a narrow, high-frequency task)
-- Event-driven integration across SaaS tools (webhooks, HTTP modules, bot APIs)
+- LLM-in-the-loop automation running on a real business process every day, not a one-off test
+- Structured output through tool use, with a fixed schema and a visible failure path
+- A rule set maintained from logged results, with rules placed in the cheapest layer that can decide them
+- Make.com scenario design: webhook, iterator, data store deduplication, filters, router, Google Sheets and Telegram
 
----
-
-*Built by [Val Mazur](https://noirvision.com) — Webflow Certified Partner, M.Sc. Computer Science. I build AI-augmented web systems: Webflow front-ends, data/logic layers, and LLM integrations.*
+Built by Val Mazur: Webflow Certified Partner, M.Sc. Computer Science. I build websites (Webflow, Astro) and automations with Make, n8n and Claude.
